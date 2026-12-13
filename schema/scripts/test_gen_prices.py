@@ -36,11 +36,11 @@ UPSTREAM = {
         cache_creation_input_token_cost_above_100k_tokens=0.625,
         cache_creation_input_token_cost_above_1hr_above_100k_tokens=1),
     "gpt-5.6-sol": spec(
-        "openai", 4, 20, 0.4, 5,
-        input_cost_per_token_above_272k_tokens=8,
-        output_cost_per_token_above_272k_tokens=30,
-        cache_read_input_token_cost_above_272k_tokens=0.8,
-        input_cost_per_token_above_272k_tokens_priority=16),
+        "openai", 5, 30, 0.5, 6.25,
+        input_cost_per_token_above_272k_tokens=10,
+        output_cost_per_token_above_272k_tokens=45,
+        cache_read_input_token_cost_above_272k_tokens=1,
+        input_cost_per_token_above_272k_tokens_priority=20),
 }
 
 
@@ -103,6 +103,14 @@ class GenPricesTest(unittest.TestCase):
             json.dump({"rates": previous}, f)
         self.check(raw)
 
+    def test_restored_openrouter_rows_do_not_override_routing_rules(self):
+        rates = gen.build({
+            "openrouter/deepseek/deepseek-v4-pro": spec("openrouter", 0.9, 1.5),
+            "openrouter/openai/gpt-6.2-sol": spec("openrouter", 2, 10),
+            "gpt-6.2-sol": spec("openai", 2, 10, 0.1),
+        })
+        self.assertEqual(set(rates), {"|gpt-6.2-sol"})
+
     def test_a_renamed_tier_field_is_refused(self):
         raw = copy.deepcopy(UPSTREAM)
         sol = raw["gpt-5.6-sol"]
@@ -135,16 +143,16 @@ class GenPricesTest(unittest.TestCase):
 
     def test_an_entry_priced_at_zero_is_left_unpriced(self):
         # Left unpriced: a silent $0 would hide a gap upstream.
-        rates = gen.build({**UPSTREAM, "openrouter/some-model": spec("openrouter", 0, 0)})
-        self.assertNotIn("openrouter|some-model", rates)
+        rates = gen.build({**UPSTREAM, "openai/some-model": spec("openai", 0, 0)})
+        self.assertNotIn("openai|some-model", rates)
         self.assertNotIn("|some-model", rates)
 
     def test_a_tier_fills_what_upstream_omits_and_skips_other_service_tiers(self):
         tiers = gen.build(UPSTREAM)["|gpt-5.6-sol"]["tiers"]
         # Cache writes scale by the tier's 2x input multiplier; the _priority
         # price is another service tier, not a second threshold.
-        self.assertEqual(tiers, [{"above": 272000, "input": 8.0, "output": 30.0, "cache_read": 0.8,
-                                  "cache_write_5m": 10.0, "cache_write_1h": 10.0}])
+        self.assertEqual(tiers, [{"above": 272000, "input": 10.0, "output": 45.0, "cache_read": 1.0,
+                                  "cache_write_5m": 12.5, "cache_write_1h": 12.5}])
         r = gen.rate("gemini/x", spec("gemini", 1.25, 10, 0.125, input_cost_per_token_above_200k_tokens=2.5))
         self.assertEqual(r["tiers"][0]["output"], 10.0)
 

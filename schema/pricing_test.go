@@ -35,8 +35,9 @@ func TestOfficialRates(t *testing.T) {
 		{"claude-fable-5-2", 8, 40, 0.20, 10, 16},
 		// Opus 5.5 reads cache at 0.05x.
 		{"claude-opus-5-5", 4, 20, 0.20, 5, 8},
-		// OpenAI prices a single cache write, so a 1h write bills as a 5m one.
+		// OpenAI's 12h rate does not apply to either of our write durations.
 		{"gpt-6.1-sol", 2, 10, 0.10, 2.50, 2.50},
+		{"gpt-6.3-astra", 8, 40, 0.40, 10, 10},
 	} {
 		r, ok := pt.Lookup("", c.model)
 		if !ok {
@@ -256,7 +257,7 @@ func TestAnUnlistedLatestAliasIsUnpricedNotGuessed(t *testing.T) {
 	}
 }
 
-// gpt-5.6-sol is 4/20, cache read 0.4, and 8/30/0.8 above 272k tokens. Opus 5
+// gpt-5.6-sol is 5/30, cache read 0.5, and 10/45/1 above 272k tokens. Opus 5
 // is given a hypothetical 7.5/37.5 tier to show that fast mode's flat price
 // replaces a tier rather than doubling it.
 func TestLongContextTiersPriceTheWholeRequest(t *testing.T) {
@@ -274,26 +275,26 @@ func TestLongContextTiersPriceTheWholeRequest(t *testing.T) {
 	}{
 		{"a prompt at the threshold stays at base",
 			Event{Source: SourceCodex, Model: "gpt-5.6-sol", Usage: at},
-			(12_000*4 + 260_000*0.4 + 10_000*20) / 1e6},
+			(12_000*5 + 260_000*0.5 + 10_000*30) / 1e6},
 		{"one token past it pays the tier throughout",
 			Event{Source: SourceCodex, Model: "gpt-5.6-sol", Usage: past},
-			(12_001*8 + 260_000*0.8 + 10_000*30) / 1e6},
+			(12_001*10 + 260_000*1 + 10_000*45) / 1e6},
 		{"cache writes count toward the prompt",
 			Event{Source: SourceClaudeCode, Model: "claude-haiku-5-5",
 				Usage: Usage{InputTokens: 1_000, CacheWrite5mTokens: 50_000, CacheWrite1hTokens: 49_001}},
 			(1_000*0.5 + 50_000*0.625 + 49_001*1.0) / 1e6},
 		{"a Gemini session total is not one request",
 			Event{Source: SourceGemini, Model: "gpt-5.6-sol", Usage: past},
-			(12_001*4 + 260_000*0.4 + 10_000*20) / 1e6},
+			(12_001*5 + 260_000*0.5 + 10_000*30) / 1e6},
 		{"a Copilot turn is not one request",
 			Event{Source: SourceCopilot, Model: "gpt-5.6-sol", Usage: past},
-			(12_001*4 + 260_000*0.4 + 10_000*20) / 1e6},
+			(12_001*5 + 260_000*0.5 + 10_000*30) / 1e6},
 		{"a Kimi turn is not one request",
 			Event{Source: SourceKimi, Model: "gpt-5.6-sol", Usage: past},
-			(12_001*4 + 260_000*0.4 + 10_000*20) / 1e6},
+			(12_001*5 + 260_000*0.5 + 10_000*30) / 1e6},
 		{"an event of unknown source is not shown to be one request",
 			Event{Model: "gpt-5.6-sol", Usage: past},
-			(12_001*4 + 260_000*0.4 + 10_000*20) / 1e6},
+			(12_001*5 + 260_000*0.5 + 10_000*30) / 1e6},
 		{"standard-speed Opus pays its tier",
 			Event{Source: SourceClaudeCode, Model: "claude-opus-5", Usage: Usage{InputTokens: 300_000}},
 			300_000 * 7.5 / 1e6},
@@ -376,7 +377,7 @@ func TestALocalModelNamedLikeACloudOneIsStillFree(t *testing.T) {
 	}
 }
 
-// LiteLLM dropped its OpenRouter rows; a closed model resold there costs what
+// A closed model resold through OpenRouter costs what
 // its maker charges, so it takes that price under OpenRouter's spelling.
 func TestOpenRouterPricesAClosedModelAtItsMakersRate(t *testing.T) {
 	pt := DefaultPriceTable()

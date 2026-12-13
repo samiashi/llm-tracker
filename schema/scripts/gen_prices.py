@@ -169,11 +169,10 @@ def maker(model: str) -> str | None:
 MIN_KEYS_RATIO = 0.8
 
 
-# Endpoints upstream stopped pricing on purpose, so a table that held them is
-# not the baseline a regeneration is measured against. LiteLLM deleted every
-# OpenRouter row on 2026-10-09 (BerriAI/litellm#45665): OpenRouter reports each
-# response's real cost, which reaches us as Event.NativeCostUSD, and Lookup
-# prices the closed models it resells at their makers' rates.
+# LiteLLM removed OpenRouter (BerriAI/litellm#45665) and later restored some
+# rows. A single list price cannot represent the different hosts it routes to.
+# Keep these rows out of both the table and its size check: Event.NativeCostUSD
+# carries the actual cost and Lookup knows which models resell at list price.
 RETIRED_ENDPOINTS = {"openrouter"}
 
 
@@ -218,8 +217,8 @@ CANARIES = {
         },
     }),
     "|gpt-5.6-sol": ("gpt-5.6-sol", {
-        "input": 4.0, "output": 20.0, "cache_read": 0.4,
-        "above_272k": {"input": 8.0, "output": 30.0, "cache_read": 0.8},
+        "input": 5.0, "output": 30.0, "cache_read": 0.5,
+        "above_272k": {"input": 10.0, "output": 45.0, "cache_read": 1.0},
     }),
 }
 
@@ -314,6 +313,8 @@ def build(raw: dict) -> dict[str, dict]:
         # provider ("moonshot/kimi-k3"); that goes in our endpoint slot so a
         # harness reporting a provider resolves precisely.
         endpoint, model = name.lower().split("/", 1) if "/" in name else ("", name.lower())
+        if endpoint in RETIRED_ENDPOINTS:
+            continue
         rates[f"{endpoint}|{model}"] = r
         if endpoint in FIRST_PARTY and maker(model) in (None, endpoint):
             rank = precedence.index(endpoint)
