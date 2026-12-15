@@ -56,9 +56,8 @@ type anthropicLine struct {
 			InferenceGeo string `json:"inference_geo"`
 			Speed        string `json:"speed"`
 
-			// Iterations lists every attempt behind the response. The
-			// top-level figures are the last one's; when a model falls back,
-			// the attempt it abandoned is an earlier entry, on its own model.
+			// A fallback reports the last attempt at the top level. An
+			// advisor response instead totals all the executor messages.
 			Iterations []anthropicIteration `json:"iterations"`
 		} `json:"usage"`
 	} `json:"message"`
@@ -99,6 +98,7 @@ func (t anthropicTokens) usage() schema.Usage {
 
 type anthropicIteration struct {
 	anthropicTokens
+	Type  string `json:"type"`
 	Model string `json:"model"`
 }
 
@@ -152,6 +152,7 @@ func (l *anthropicLine) toEvent(src schema.Source, c *Ctx, accountRef string) (s
 	u := l.Message.Usage
 
 	usage := u.usage()
+	covered := executorIterations(u.Iterations, &usage, u.CacheCreationInputTokens)
 	usage.ReasoningTokens = u.OutputTokensDetails.ThinkingTokens
 	usage.WebSearchCalls = u.ServerToolUse.WebSearchRequests
 	usage.WebFetchCalls = u.ServerToolUse.WebFetchRequests
@@ -191,25 +192,63 @@ func (l *anthropicLine) toEvent(src schema.Source, c *Ctx, accountRef string) (s
 		InferenceGeo: strings.TrimSuffix(u.InferenceGeo, "not_available"),
 		Speed:        u.Speed,
 		Effort:       cmp.Or(l.PerTurnEffort, l.Effort),
+
+		ExecutorIterations: covered,
 	}, true
 }
 
-// abandonedAttempts returns an event for each attempt a model fallback gave
-// up on: every iteration but the last, whose usage is the response's own.
-// Keyed on the response and the attempt's position, so the several streamed
-// lines of one response store each attempt once.
-func (l *anthropicLine) abandonedAttempts(response schema.Event) []schema.Event {
-	its := l.Message.Usage.Iterations
+// executorIterations identifies the message rows already counted in an
+// advisor response. A fallback also starts with a message, but that attempt
+// is billed separately, so never discard it on the strength of its type alone.
+func executorIterations(its []anthropicIteration, usage *schema.Usage, writes int64) []int {
 	if len(its) < 2 {
 		return nil
 	}
+	var covered []int
+	var w5, w1 int64
+	for i, it := range its {
+		switch it.Type {
+		case "message":
+			covered = append(covered, i)
+			u := it.usage()
+			w5 += u.CacheWrite5mTokens
+			w1 += u.CacheWrite1hTokens
+		case "advisor_message":
+		default:
+			return nil
+		}
+	}
+	if len(covered) == len(its) || len(covered) == 0 {
+		return nil
+	}
+	// Claude Code can repeat just the first message's TTL split alongside
+	// the full combined count. The individual splits recover the missing
+	// writes when they add up to that count.
+	if w5+w1 == writes && writes > usage.CacheWrite5mTokens+usage.CacheWrite1hTokens {
+		usage.CacheWrite5mTokens, usage.CacheWrite1hTokens = w5, w1
+	}
+	return covered
+}
+
+// extraIterations keeps the original position in the key across streamed
+// copies. An advisor is separately billed even when it is the last entry.
+func (l *anthropicLine) extraIterations(response schema.Event) []schema.Event {
+	its := l.Message.Usage.Iterations
 	var out []schema.Event
-	for i, it := range its[:len(its)-1] {
+	for i, it := range its {
+		if len(response.ExecutorIterations) > 0 {
+			if it.Type == "message" {
+				continue
+			}
+		} else if i == len(its)-1 && it.Type != "advisor_message" {
+			continue
+		}
 		usage := it.usage()
 		if usage.TotalTokens() == 0 {
 			continue
 		}
 		ev := response
+		ev.ExecutorIterations = nil
 		ev.NativeID = response.NativeID + "#" + strconv.Itoa(i)
 		ev.ID = schema.MakeID(response.Source, ev.NativeID)
 		ev.Model = cmp.Or(it.Model, "unknown")
@@ -247,7 +286,7 @@ func (a ClaudeCode) Collect(ctx context.Context, c *Ctx) (Result, error) {
 			ev.AgentVersion = l.Version
 			c.attributeProxied(ctx, &ev)
 			c.emit(ev)
-			for _, a := range l.abandonedAttempts(ev) {
+			for _, a := range l.extraIterations(ev) {
 				c.emit(a)
 			}
 		}
@@ -343,7 +382,7 @@ func (a Cowork) Collect(ctx context.Context, c *Ctx) (Result, error) {
 		if ev, ok := l.toEvent(schema.SourceCowork, c, acct); ok {
 			ev.Surface = schema.SurfaceDesktop
 			c.emit(ev)
-			for _, a := range l.abandonedAttempts(ev) {
+			for _, a := range l.extraIterations(ev) {
 				c.emit(a)
 			}
 		}

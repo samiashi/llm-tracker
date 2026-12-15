@@ -17,6 +17,21 @@ import (
 // rules to its own copy.
 func Superseded(src schema.Source, events []schema.Event) []string {
 	switch src {
+	case schema.SourceClaudeCode, schema.SourceCowork:
+		type row struct{ machine, id string }
+		covered := map[row]bool{}
+		for i := range events {
+			for _, id := range events[i].IncludedIterationIDs() {
+				covered[row{events[i].MachineID, id}] = true
+			}
+		}
+		var out []string
+		for _, e := range events {
+			if e.Collector < 12 && covered[row{e.MachineID, e.ID}] {
+				out = append(out, e.ID)
+			}
+		}
+		return out
 	case schema.SourceCline, schema.SourceRooCode:
 		return supersededCline(events)
 	case schema.SourceContinue:

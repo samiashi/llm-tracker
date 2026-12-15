@@ -199,8 +199,8 @@ func (c *Ctx) attributeProxied(ctx context.Context, e *schema.Event) {
 // stored before the monitor recorded their request, and requeues them for
 // upload. Returns how many rows it moved.
 //
-// An abandoned attempt (abandonedAttempts) has its own model and counts, so it
-// matches no record; it takes its response's account, as it does when read.
+// Advisors and abandoned attempts have their own models and counts, so they
+// take the response's account here as they do on the first read.
 func ReattributeProxied(ctx context.Context, c *Ctx, since time.Time) (int, error) {
 	if c.Proxy == nil {
 		return 0, nil

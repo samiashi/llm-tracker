@@ -101,8 +101,15 @@ func TestCrossingTenReReadsWhatItCorrected(t *testing.T) {
 			t.Errorf("SourcesNeedingBackfill(9) = %v, missing %s", got, s)
 		}
 	}
-	if got := SourcesNeedingDedupe(9); !slices.Equal(got, []schema.Source{schema.SourceContinue}) {
+	if got := SourcesNeedingDedupe(9); !slices.Contains(got, schema.SourceContinue) {
 		t.Errorf("SourcesNeedingDedupe(9) = %v, want continue: version 10 re-keys it", got)
+	}
+}
+
+func TestCrossingTwelveReReadsAndDedupesBothClaudeSources(t *testing.T) {
+	want := []schema.Source{schema.SourceClaudeCode, schema.SourceCowork}
+	if !slices.Equal(backfillOnUpgrade[12], want) || !slices.Equal(dedupeOnUpgrade[12], want) {
+		t.Fatalf("collector 12 backfill=%v dedupe=%v, want %v", backfillOnUpgrade[12], dedupeOnUpgrade[12], want)
 	}
 }
 

@@ -373,3 +373,37 @@ func TestCodexOrdinalKeysBelowTheLegacyFloorAreKept(t *testing.T) {
 		t.Errorf("m2 holds %v, want %v", got, want)
 	}
 }
+
+func TestClaudeExecutorRetiresOnlyCoveredLegacyIterations(t *testing.T) {
+	for _, src := range []schema.Source{schema.SourceClaudeCode, schema.SourceCowork} {
+		t.Run(string(src), func(t *testing.T) {
+			d := newDB(t)
+			parent := keyed(src, "m", "r", "s", rekeyAt, 100)
+			old := keyed(src, "m", "r#0", "s", rekeyAt, 40)
+			advisor := keyed(src, "m", "r#1", "s", rekeyAt, 150)
+			unmatched := keyed(src, "m", "other#0", "s", rekeyAt, 20)
+			parent.Collector, old.Collector, advisor.Collector = 11, 11, 11
+			withoutMigrationsAfter(t, d, 24, func() {
+				storeRaw(t, d, parent, old, advisor, unmatched)
+			})
+			check := func(want ...string) {
+				t.Helper()
+				if got := nativeIDs(t, d, src, "m"); !slices.Equal(got, want) {
+					t.Fatalf("stored %v, want %v", got, want)
+				}
+			}
+			check("other#0", "r", "r#0", "r#1")
+			parent.Collector, parent.ExecutorIterations = 12, []int{0, 2}
+			ingestFrom(t, d, "other-machine", parent)
+			check("other#0", "r", "r#0", "r#1")
+			ingestFrom(t, d, "m", parent)
+			check("other#0", "r", "r#1")
+			ingestFrom(t, d, "m", old, parent)
+			check("other#0", "r", "r#1")
+			ingestFrom(t, d, "other-machine", old)
+			if got := nativeIDs(t, d, src, "other-machine"); !slices.Equal(got, []string{"r#0"}) {
+				t.Fatalf("another machine's row was dropped: %v", got)
+			}
+		})
+	}
+}

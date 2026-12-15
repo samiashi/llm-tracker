@@ -190,7 +190,7 @@ func sanitise(events []schema.Event, machine string) (kept []schema.Event, rejec
 	ceil := time.Now().AddDate(0, 0, 2)
 	for _, e := range events {
 		switch {
-		case !plausible(e.Usage),
+		case !plausible(e.Usage), len(e.ExecutorIterations) > 1024,
 			!e.TS.IsZero() && (e.TS.Before(floor) || e.TS.After(ceil)),
 			e.NativeCostUSD != nil && (*e.NativeCostUSD < 0 || *e.NativeCostUSD > maxNativeCostUSD),
 			foreignKey(e, machine):

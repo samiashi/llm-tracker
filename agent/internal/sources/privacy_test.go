@@ -33,7 +33,7 @@ var wireKeys = map[reflect.Type][]string{
 	reflect.TypeFor[schema.Event](): {"v", "id", "native_id", "source", "surface", "ts",
 		"machine_id", "account_ref", "account_exact", "provider", "model", "endpoint", "usage",
 		"inference_geo", "speed", "effort", "cost_basis", "native_cost_usd",
-		"session_id", "is_subagent", "agent_version",
+		"session_id", "is_subagent", "agent_version", "executor_iterations",
 		// The collector version that read the event: an integer.
 		"collector"},
 	reflect.TypeFor[schema.Usage](): {"input_tokens", "output_tokens", "cache_read_tokens",

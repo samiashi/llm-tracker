@@ -188,6 +188,11 @@ func TestIngestDropsImplausibleEventsAndKeepsTheRest(t *testing.T) {
 		name string
 		bad  schema.Event
 	}{
+		{"too many executor iterations", func() schema.Event {
+			e := good
+			e.ExecutorIterations = make([]int, 1025)
+			return e
+		}()},
 		{"negative input", func() schema.Event {
 			e := event("x", "m", "anthropic:a", 0)
 			e.Usage.InputTokens = -1

@@ -186,7 +186,7 @@ func pendingDedupe(ctx context.Context, st *store.Store) []string {
 func dedupeSuperseded(ctx context.Context, st *store.Store, sum *Summary, log *slog.Logger) {
 	var still []string
 	for _, src := range pendingDedupe(ctx, st) {
-		payloads, err := st.SourcePayloads(ctx, src)
+		payloads, err := st.DedupePayloads(ctx, src)
 		if err != nil {
 			log.Warn("dedupe: reading stored events", "source", src, "err", err)
 			still = append(still, src)

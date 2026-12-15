@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/samiashi/llm-tracker/agent/internal/store"
@@ -153,5 +155,69 @@ func TestCoworkCreditsTheAccountItsSessionIsFiledUnder(t *testing.T) {
 	if len(evs) != 1 || evs[0].AccountRef != "anthropic:"+owner ||
 		evs[0].Surface != schema.SurfaceDesktop || evs[0].CostBasis != schema.CostRateCard {
 		t.Fatalf("events %+v, want one desktop event credited to %s at rate card", evs, owner)
+	}
+}
+
+func TestAdvisorUsageIsSeparateFromTheExecutorTotal(t *testing.T) {
+	// The combined write count spans both messages, but the top-level TTL
+	// breakdown is just the first one's. The advisor has its own cache.
+	line := `{"type":"assistant","requestId":"r","timestamp":"2026-12-15T10:00:00Z",
+	  "message":{"id":"m","model":"claude-opus-5-5","usage":{
+	    "input_tokens":4,"output_tokens":12,"cache_read_input_tokens":300,
+	    "cache_creation_input_tokens":30,"cache_creation":{"ephemeral_1h_input_tokens":10},
+	    "iterations":[
+	      {"type":"message","input_tokens":2,"output_tokens":5,"cache_read_input_tokens":100,
+	       "cache_creation":{"ephemeral_1h_input_tokens":10}},
+	      {"type":"advisor_message","model":"claude-fable-5-2","input_tokens":150,"output_tokens":8,
+	       "cache_creation_input_tokens":6},
+	      {"type":"message","input_tokens":2,"output_tokens":7,"cache_read_input_tokens":200,
+	       "cache_creation":{"ephemeral_5m_input_tokens":20}}
+	    ]}}}`
+	line = strings.ReplaceAll(line, "\n", "")
+	for _, a := range []Adapter{ClaudeCode{}, Cowork{}} {
+		t.Run(string(a.Name()), func(t *testing.T) {
+			events := collectFile(t, a, filepath.Join(a.Roots()[0], "session.jsonl"), line+"\n"+line+"\n")
+			if len(events) != 2 || totalOf(events) != 346+164 {
+				t.Fatalf("want the executor and advisor exactly once, got %+v", events)
+			}
+			for _, e := range events {
+				switch e.NativeID {
+				case "r|m":
+					if e.Model != "claude-opus-5-5" || e.Usage.CacheWrite1hTokens != 10 ||
+						e.Usage.CacheWrite5mTokens != 20 || !slices.Equal(e.ExecutorIterations, []int{0, 2}) {
+						t.Fatalf("wrong executor usage: %+v", e)
+					}
+					old := schema.Event{ID: schema.MakeID(a.Name(), "r|m#0"), MachineID: e.MachineID, Collector: 11}
+					other := old
+					other.MachineID = "other"
+					if got := Superseded(a.Name(), []schema.Event{old, e}); !slices.Equal(got, []string{old.ID}) {
+						t.Fatalf("covered executor rows = %v, want %s", got, old.ID)
+					}
+					if len(Superseded(a.Name(), []schema.Event{other, e})) != 0 {
+						t.Fatal("retired another machine's iteration")
+					}
+				case "r|m#1":
+					if e.Model != "claude-fable-5-2" || e.Usage.TotalTokens() != 164 || len(e.ExecutorIterations) != 0 {
+						t.Fatalf("wrong advisor usage: %+v", e)
+					}
+				default:
+					t.Fatalf("unexpected iteration: %+v", e)
+				}
+			}
+		})
+	}
+}
+
+func TestTrailingAdvisorStillCounts(t *testing.T) {
+	line := `{"type":"assistant","requestId":"r","timestamp":"2026-12-15T10:00:00Z",
+	  "message":{"id":"m","model":"claude-opus-5-5","usage":{"input_tokens":30,
+	    "iterations":[{"type":"message","input_tokens":10},
+	      {"type":"advisor_message","model":"claude-fable-5-2","input_tokens":100},
+	      {"type":"message","input_tokens":20},
+	      {"type":"advisor_message","model":"claude-fable-5-2","input_tokens":200}]}}}`
+	line = strings.ReplaceAll(line, "\n", "")
+	events := collectFile(t, ClaudeCode{}, ".claude/projects/session.jsonl", line+"\n")
+	if len(events) != 3 || totalOf(events) != 330 {
+		t.Fatalf("want the response and both advisors, got %+v", events)
 	}
 }

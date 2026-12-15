@@ -72,8 +72,19 @@ func (s *Store) CountSource(ctx context.Context, source string) (int64, error) {
 
 // SourcePayloads returns the payload of every stored event from one source.
 func (s *Store) SourcePayloads(ctx context.Context, source string) ([]json.RawMessage, error) {
+	return s.sourcePayloads(ctx, source, false)
+}
+
+// DedupePayloads avoids materialising millions of ordinary Claude responses
+// for an upgrade that only pairs iterations and their enclosing responses.
+func (s *Store) DedupePayloads(ctx context.Context, source string) ([]json.RawMessage, error) {
+	return s.sourcePayloads(ctx, source, source == "claude_code" || source == "cowork")
+}
+
+func (s *Store) sourcePayloads(ctx context.Context, source string, iterationsOnly bool) ([]json.RawMessage, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT payload FROM event WHERE json_extract(payload, '$.source') = ?`, source)
+		`SELECT payload FROM event WHERE json_extract(payload, '$.source') = ?
+		 AND (NOT ? OR instr(payload, '"executor_iterations"') OR instr(payload, '#'))`, source, iterationsOnly)
 	if err != nil {
 		return nil, err
 	}

@@ -332,6 +332,15 @@ func (d *DB) storeEventsTx(ctx context.Context, tx *sql.Tx, login string, b *sch
 		// neither stored nor refused.
 		if n, _ := r.RowsAffected(); n > 0 {
 			res.EventsStored++
+			// Only a stored response can retire its duplicate executor rows.
+			// The same transaction covers both, including on an upsert.
+			for _, id := range e.IncludedIterationIDs() {
+				if _, err := tx.ExecContext(ctx,
+					`INSERT OR IGNORE INTO claude_executor_iteration(machine_id, id) VALUES (?, ?)`,
+					b.MachineID, id); err != nil {
+					return nil, err
+				}
+			}
 			if !inserted {
 				merged = append(merged, e.ID)
 			}

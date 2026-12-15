@@ -25,7 +25,8 @@ import "github.com/samiashi/llm-tracker/schema"
 //	    Continue keys each record on the machine too, and names Google's API
 //	    "gemini", as pricing does.
 //	11: Claude Code takes the account CLIProxyAPI served a request from.
-const CollectorVersion = 11
+//	12: Claude Code and Cowork count only the advisor separately from its executor.
+const CollectorVersion = 12
 
 // backfillOnUpgrade names, for each collector version, the sources whose
 // stored rows that version invalidates. Crossing it resets their cursors, so
@@ -55,6 +56,7 @@ var backfillOnUpgrade = map[int][]schema.Source{
 		schema.SourceContinue, // re-keyed on the machine; provider corrected
 	},
 	11: {schema.SourceClaudeCode}, // account of a proxied request corrected
+	12: {schema.SourceClaudeCode, schema.SourceCowork},
 }
 
 // purgeOnUpgrade names the sources a version re-keys where no old row can be
@@ -84,6 +86,7 @@ var dedupeOnUpgrade = map[int][]schema.Source{
 	5:  {schema.SourceCline, schema.SourceRooCode, schema.SourceContinue},
 	9:  {schema.SourceContinue},
 	10: {schema.SourceContinue},
+	12: {schema.SourceClaudeCode, schema.SourceCowork},
 }
 
 // SourcesNeedingPurge returns the sources whose rows must be discarded, rather

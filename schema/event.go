@@ -6,6 +6,7 @@ package schema
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strconv"
 	"time"
 )
 
@@ -141,10 +142,29 @@ type Event struct {
 
 	AgentVersion string `json:"agent_version,omitempty"`
 
+	// ExecutorIterations lists positions already included in Claude's response
+	// usage. Older collectors also stored these as separate fallback attempts.
+	ExecutorIterations []int `json:"executor_iterations,omitempty"`
+
 	// Collector is the agent's CollectorVersion when it read this event. A
 	// newer collector's reading replaces an older one's on the server, which
 	// is how a corrected adapter reaches rows already uploaded.
 	Collector int `json:"collector,omitempty"`
+}
+
+// IncludedIterationIDs names the legacy rows that duplicate this response.
+// Derive ids here so the agent and server always retire the same rows.
+func (e *Event) IncludedIterationIDs() []string {
+	if len(e.ExecutorIterations) == 0 || e.Collector < 12 ||
+		(e.Source != SourceClaudeCode && e.Source != SourceCowork) ||
+		e.NativeID == "" || e.ID != MakeID(e.Source, e.NativeID) {
+		return nil
+	}
+	ids := make([]string, 0, len(e.ExecutorIterations))
+	for _, i := range e.ExecutorIterations {
+		ids = append(ids, MakeID(e.Source, e.NativeID+"#"+strconv.Itoa(i)))
+	}
+	return ids
 }
 
 // Usage holds the token counts.
