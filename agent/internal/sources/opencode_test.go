@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/samiashi/llm-tracker/agent/internal/store"
@@ -308,13 +309,43 @@ func TestOpenCodeRetriesInvalidUsageWithoutBlockingOtherCalls(t *testing.T) {
 	c := openCodeCtx(t, `{"role":"assistant","tokens":{"input":7}}`)
 	exec := addOpenCodeV2(t, c)
 	exec(`INSERT INTO session_message VALUES
-	      ('broken','ses_1','assistant',1,2,'{"tokens":{"input":"bad"}}'),
+	      ('broken','ses_1','assistant',1,2,'{"tokens":{"input":"invalid-input-marker"}}'),
+	      ('invalid','ses_1','assistant',2,3,'{"tokens":{"output":"invalid-output-marker"}}'),
 	      ('good','ses_1','assistant',3,4,'{"tokens":{"input":5}}')`)
-	if res, err := (OpenCode{}).Collect(t.Context(), c); err == nil || res.Stored != 2 {
-		t.Fatalf("want both good calls and a read error, got %+v, %v", res, err)
+	res, err := (OpenCode{}).Collect(t.Context(), c)
+	if err != nil || res.Stored != 2 || len(res.Errors) != 2 {
+		t.Fatalf("want both good calls and two row errors, got %+v, %v", res, err)
 	}
-	exec(`UPDATE session_message SET data='{"tokens":{"input":10}}' WHERE id='broken'`)
-	if res, err := (OpenCode{}).Collect(t.Context(), c); err != nil || res.Scanned != 2 || res.Stored != 1 {
-		t.Fatalf("want only the failed table retried and one new call, got %+v, %v", res, err)
+	for _, rowErr := range res.Errors {
+		if strings.Contains(rowErr.Error(), "invalid-input-marker") || strings.Contains(rowErr.Error(), "invalid-output-marker") {
+			t.Fatal("raw field value in a scan error")
+		}
+	}
+	exec(`UPDATE session_message SET data='{"tokens":{"input":10}}' WHERE id IN ('broken','invalid')`)
+	if res, err := (OpenCode{}).Collect(t.Context(), c); err != nil || res.Scanned != 3 || res.Stored != 2 || len(res.Errors) != 0 {
+		t.Fatalf("want only the failed table retried and two new calls, got %+v, %v", res, err)
+	}
+}
+
+func TestOpenCodeRecentWritesCanShareATimestamp(t *testing.T) {
+	c := openCodeCtx(t)
+	exec := addOpenCodeV2(t, c)
+	// Put the writer ahead of the collector so the test cannot age out of the overlap.
+	exec(`INSERT INTO session_message VALUES ('a','ses_1','assistant',1,unixepoch()*1000+60000,'{"tokens":{"input":1}}')`)
+	collected(t, c)
+	exec(`INSERT INTO session_message SELECT 'b',session_id,type,time_created,time_updated,data FROM session_message`)
+	if got := collected(t, c); len(got) != 2 {
+		t.Fatalf("got %d calls, want both writes in the same millisecond", len(got))
+	}
+}
+
+func TestOpenCodeLegacyQueryFailureDoesNotBlockV2(t *testing.T) {
+	c := openCodeCtx(t)
+	exec := addOpenCodeV2(t, c)
+	exec(`DROP TABLE session; INSERT INTO session_message VALUES ('a','ses_1','assistant',1,2,'{"tokens":{"input":1}}')`)
+	res, err := (OpenCode{}).Collect(t.Context(), c)
+	mark, metaErr := c.Store.Meta(t.Context(), openCodeV2WatermarkKey)
+	if err == nil || res.Stored != 1 || metaErr != nil || mark != "2" {
+		t.Fatalf("want legacy error and committed v2 call, got %+v, %v, marker %q (%v)", res, err, mark, metaErr)
 	}
 }

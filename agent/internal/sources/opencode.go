@@ -130,7 +130,7 @@ func readOpenCodeMessages(ctx context.Context, db *sql.DB, c *Ctx, res *Result, 
 	defer rows.Close()
 
 	newWatermark := since
-	var scanErr error
+	previousErrors := len(res.Errors)
 	for rows.Next() {
 		var (
 			id, sessionID                string
@@ -146,7 +146,7 @@ func readOpenCodeMessages(ctx context.Context, db *sql.DB, c *Ctx, res *Result, 
 			&subagent, &cost, &tin, &tout, &treason, &tcr, &tcw, &created); err != nil {
 			// Keep collecting other rows, but retry this table next pass.
 			// Scan errors can quote raw field values, so don't log them.
-			scanErr = errors.New("opencode: invalid message usage metadata")
+			res.Errors = append(res.Errors, errors.New("opencode: invalid message usage metadata"))
 			continue
 		}
 		newWatermark = max(newWatermark, min(updated, cutoff))
@@ -208,11 +208,8 @@ func readOpenCodeMessages(ctx context.Context, db *sql.DB, c *Ctx, res *Result, 
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if scanErr != nil {
-		return scanErr
-	}
 	// Both watermarks commit with the rows they cover.
-	if newWatermark > since {
+	if newWatermark > since && len(res.Errors) == previousErrors {
 		c.StageMeta(key, strconv.FormatInt(newWatermark, 10))
 	}
 	return nil
