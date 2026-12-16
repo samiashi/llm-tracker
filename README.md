@@ -50,6 +50,10 @@ own copy of its binary, which only `install` replaces.
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | Claude Code, Claude Cowork, Codex, opencode | Gemini CLI, GitHub Copilot CLI, Kimi Code, DeepSeek Harness, Z.ai ZCode, Cline, Roo Code, Continue |
 
+OpenCode 1.x and 2.x are supported. The tracker counts recorded responses and
+2.x compaction calls. Session totals can include additional usage without a
+corresponding message, which the tracker cannot attribute to a model call.
+
 Models reached through Claude Code (GLM, Kimi, DeepSeek) count with it.
 Cursor, Windsurf and the ChatGPT app keep no usable token record on disk, so
 they are not tracked. An adapter for them would report confident, wrong

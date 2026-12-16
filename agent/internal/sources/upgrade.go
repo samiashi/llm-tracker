@@ -26,7 +26,8 @@ import "github.com/samiashi/llm-tracker/schema"
 //	    "gemini", as pricing does.
 //	11: Claude Code takes the account CLIProxyAPI served a request from.
 //	12: Claude Code and Cowork count only the advisor separately from its executor.
-const CollectorVersion = 12
+//	13: OpenCode reads 2.x responses and compactions alongside legacy messages.
+const CollectorVersion = 13
 
 // backfillOnUpgrade names, for each collector version, the sources whose
 // stored rows that version invalidates. Crossing it resets their cursors, so
@@ -57,6 +58,7 @@ var backfillOnUpgrade = map[int][]schema.Source{
 	},
 	11: {schema.SourceClaudeCode}, // account of a proxied request corrected
 	12: {schema.SourceClaudeCode, schema.SourceCowork},
+	13: {schema.SourceOpenCode},
 }
 
 // purgeOnUpgrade names the sources a version re-keys where no old row can be

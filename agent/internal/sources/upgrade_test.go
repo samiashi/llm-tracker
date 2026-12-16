@@ -146,3 +146,10 @@ func TestCrossingNineReReadsEverySourceItCorrected(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenCodeV2BackfillsWithoutDiscardingHistory(t *testing.T) {
+	if !slices.Equal(backfillOnUpgrade[13], []schema.Source{schema.SourceOpenCode}) ||
+		len(purgeOnUpgrade[13]) != 0 || len(dedupeOnUpgrade[13]) != 0 {
+		t.Fatal("collector 13 must rewind only OpenCode and preserve existing IDs")
+	}
+}

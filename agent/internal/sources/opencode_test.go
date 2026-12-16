@@ -206,3 +206,115 @@ func TestOpenCodeMarksSubagentsByTheirChildSession(t *testing.T) {
 		}
 	}
 }
+
+func addOpenCodeV2(t *testing.T, c *Ctx) func(string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", (OpenCode{}).dbPath(c))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT);
+	      CREATE TABLE session_message (
+	           id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+	           time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+	      INSERT INTO session_v2 VALUES ('ses_1', NULL), ('child', 'ses_1')`)
+	return exec
+}
+
+func TestOpenCodeV2CollectsUsagePerCall(t *testing.T) {
+	c := openCodeCtx(t)
+	exec := addOpenCodeV2(t, c)
+	exec(`DROP TABLE message; DROP TABLE session;
+	      INSERT INTO session_message VALUES
+	        ('reply','ses_1','assistant',1797430643806,1797430674828,
+	          '{"model":{"id":"deepseek-v4.1-flash-free","providerID":"opencode","variant":"max"},
+	            "cost":0,"tokens":{"input":337,"output":319,"reasoning":2296,"cache":{"read":129024,"write":0}},
+	            "time":{"created":1797430643806}}'),
+	        ('compact','child','compaction',1797430680000,1797430680001,
+	          '{"model":{"id":"m","providerID":"p"},"tokens":{"input":1,"cache":{"write":10}},"cost":0.25}'),
+	        ('ignored','ses_1','user',1,2,'{"tokens":{"input":999}}'),
+	        ('pending','ses_1','assistant',3,4,'{"model":{"id":"m"}}')`)
+	got := collected(t, c)
+	if len(got) != 2 {
+		t.Fatalf("got %d events, want a reply and a compaction", len(got))
+	}
+	for _, e := range got {
+		switch e.NativeID {
+		case "reply":
+			if e.Model != "deepseek-v4.1-flash-free" || e.Endpoint != "opencode" || e.Provider != e.Endpoint ||
+				e.Effort != "max" || e.SessionID != "ses_1" || e.IsSubagent || e.TS.UnixMilli() != 1797430643806 ||
+				e.Usage.InputTokens != 337 || e.Usage.OutputTokens != 2615 || e.Usage.ReasoningTokens != 2296 ||
+				e.Usage.CacheReadTokens != 129024 || e.Usage.TotalTokens() != 131976 ||
+				e.CostBasis != schema.CostBilled || e.NativeCostUSD == nil || *e.NativeCostUSD != 0 {
+				t.Errorf("wrong DeepSeek reading: %+v", e)
+			}
+		case "compact":
+			if !e.IsSubagent || e.SessionID != "child" || e.TS.UnixMilli() != 1797430680000 ||
+				e.Usage.CacheWrite5mTokens != 10 || e.NativeCostUSD == nil || *e.NativeCostUSD != 0.25 {
+				t.Errorf("wrong compaction reading: %+v", e)
+			}
+		default:
+			t.Errorf("unexpected event %q", e.NativeID)
+		}
+	}
+}
+
+func TestOpenCodeMigrationAndStreaming(t *testing.T) {
+	c := openCodeCtx(t, `{"role":"assistant","modelID":"m","tokens":{"input":100}}`)
+	if got := collected(t, c); len(got) != 1 {
+		t.Fatal("missing legacy event")
+	}
+	// An upgrade can copy old messages and leave the original tables in place.
+	// The new table also has rows older than the legacy watermark.
+	exec := addOpenCodeV2(t, c)
+	exec(`INSERT INTO session_message VALUES
+	      ('msg_0','ses_1','assistant',1,2,'{"model":{"id":"m"},"tokens":{"input":100}}'),
+	      ('live','ses_1','assistant',2,3,'{"model":{"id":"m"}}'),
+	      ('backfill','ses_1','assistant',2,3,'{"model":{"id":"m"},"tokens":{"input":5}}')`)
+	if got := collected(t, c); len(got) != 2 {
+		t.Fatalf("got %d events after migration, want original and backfill", len(got))
+	}
+	exec(`UPDATE session_message SET time_updated=4,
+	      data='{"model":{"id":"m"},"tokens":{"input":20}}' WHERE id='live'`)
+	if got := collected(t, c); len(got) != 3 {
+		t.Fatalf("got %d events after completion, want 3", len(got))
+	}
+	exec(`UPDATE session_message SET time_updated=5,
+	      data='{"model":{"id":"m"},"tokens":{"input":30}}' WHERE id='live'`)
+	got := collected(t, c)
+	var total int64
+	for _, e := range got {
+		total += e.Usage.TotalTokens()
+		if e.ID != schema.MakeID(schema.SourceOpenCode, e.NativeID) || e.NativeCostUSD != nil {
+			t.Errorf("wrong identity or missing cost handling: %+v", e)
+		}
+	}
+	if len(got) != 3 || total != 135 {
+		t.Fatalf("got %d events, %d tokens, want 3 and 135", len(got), total)
+	}
+	if res, err := (OpenCode{}).Collect(t.Context(), c); err != nil || res.Stored != 0 || res.Scanned != 0 {
+		t.Fatalf("unchanged pass: %+v, %v", res, err)
+	}
+}
+
+func TestOpenCodeRetriesInvalidUsageWithoutBlockingOtherCalls(t *testing.T) {
+	c := openCodeCtx(t, `{"role":"assistant","tokens":{"input":7}}`)
+	exec := addOpenCodeV2(t, c)
+	exec(`INSERT INTO session_message VALUES
+	      ('broken','ses_1','assistant',1,2,'{"tokens":{"input":"bad"}}'),
+	      ('good','ses_1','assistant',3,4,'{"tokens":{"input":5}}')`)
+	if res, err := (OpenCode{}).Collect(t.Context(), c); err == nil || res.Stored != 2 {
+		t.Fatalf("want both good calls and a read error, got %+v, %v", res, err)
+	}
+	exec(`UPDATE session_message SET data='{"tokens":{"input":10}}' WHERE id='broken'`)
+	if res, err := (OpenCode{}).Collect(t.Context(), c); err != nil || res.Scanned != 2 || res.Stored != 1 {
+		t.Fatalf("want only the failed table retried and one new call, got %+v, %v", res, err)
+	}
+}

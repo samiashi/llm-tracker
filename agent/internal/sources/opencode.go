@@ -3,6 +3,7 @@ package sources
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,17 +29,55 @@ type OpenCode struct{}
 func (OpenCode) Name() schema.Source { return schema.SourceOpenCode }
 func (OpenCode) Roots() []string     { return []string{".local/share/opencode"} }
 
-// openCodeWatermarkKey holds the message table's last time_updated read.
-const openCodeWatermarkKey = "opencode:message_watermark"
+// An upgrade can copy history into session_message while leaving message
+// intact. The two tables advance independently. Keep the original message
+// ID in both layouts so the archive merges copies and retains the larger reading.
+const (
+	openCodeWatermarkKey   = "opencode:message_watermark"
+	openCodeV2WatermarkKey = "opencode:session_message_watermark"
+)
+
+// Select only usage metadata. The rest of data can include message content
+// and entire provider error bodies. A subagent runs in a child session.
+// The agent name alone would mislabel primary agents like plan and the
+// hidden title, summary and compaction agents.
+const openCodeUsageColumns = `
+	       COALESCE(s.parent_id, '') <> '',
+	       json_extract(m.data,'$.cost'),
+	       json_extract(m.data,'$.tokens.input'),
+	       json_extract(m.data,'$.tokens.output'),
+	       json_extract(m.data,'$.tokens.reasoning'),
+	       json_extract(m.data,'$.tokens.cache.read'),
+	       json_extract(m.data,'$.tokens.cache.write')`
+
+const openCodeMessages = `
+	SELECT m.id, m.session_id, m.time_updated,
+	       json_extract(m.data,'$.modelID'),
+	       json_extract(m.data,'$.providerID'),
+	       json_extract(m.data,'$.variant'),` + openCodeUsageColumns + `,
+	       json_extract(m.data,'$.time.created')
+	FROM message m LEFT JOIN session s ON s.id = m.session_id
+	WHERE m.time_updated > ? AND json_extract(m.data,'$.role') = 'assistant'`
+
+// In 2.x a context compaction is a separate model call. Both types can
+// exist before their usage arrives, and a migrated compaction marker may
+// never have tokens of its own.
+const openCodeV2Messages = `
+	SELECT m.id, m.session_id, m.time_updated,
+	       json_extract(m.data,'$.model.id'),
+	       json_extract(m.data,'$.model.providerID'),
+	       json_extract(m.data,'$.model.variant'),` + openCodeUsageColumns + `,
+	       m.time_created
+	FROM session_message m LEFT JOIN session_v2 s ON s.id = m.session_id
+	WHERE m.time_updated > ? AND m.type IN ('assistant', 'compaction')`
 
 func (a OpenCode) dbPath(c *Ctx) string {
 	return filepath.Join(c.Home, a.Roots()[0], "opencode.db")
 }
 
-// Collect reads one event per assistant response, from the `message` table:
-// each row carries its own time, model, provider and variant. The `session`
-// table's running totals would stamp a whole conversation at the moment it
-// was last touched, on whatever model it ended with.
+// Collect reads one event per model call, each with its own time, model,
+// provider and variant. Using session totals would stamp a whole conversation
+// at the moment it was last touched, on whatever model it ended with.
 func (a OpenCode) Collect(ctx context.Context, c *Ctx) (Result, error) {
 	var res Result
 	path := a.dbPath(c)
@@ -54,45 +93,44 @@ func (a OpenCode) Collect(ctx context.Context, c *Ctx) (Result, error) {
 	}
 	defer db.Close()
 
-	// A message is rewritten as it streams, so the watermark is on
-	// time_updated and a changed row is read again; the max-wins upsert turns
-	// the repeat into an update. The key is the message table's own: another
-	// table's watermark counts in a different time base.
-	var since int64
-	if v, err := c.Store.Meta(ctx, openCodeWatermarkKey); err == nil && v != "" {
-		since, _ = strconv.ParseInt(v, 10, 64)
-	}
-
-	// Every field is named. `data` also holds a `summary` and, on a failed
-	// call, the provider's entire error response body -- so it is never read
-	// whole, and nothing here can carry a prompt or a completion.
-	//
-	// A subagent runs in a child session of the one that started it, and
-	// that, not the agent's name, is what marks it: opencode's primary agents
-	// include plan and the hidden compaction, title and summary, which all
-	// run in the root session.
-	rows, err := db.QueryContext(ctx, `
-		SELECT m.id, m.session_id, m.time_updated,
-		       json_extract(m.data,'$.modelID'),
-		       json_extract(m.data,'$.providerID'),
-		       json_extract(m.data,'$.variant'),
-		       COALESCE(s.parent_id, '') <> '',
-		       json_extract(m.data,'$.cost'),
-		       json_extract(m.data,'$.tokens.input'),
-		       json_extract(m.data,'$.tokens.output'),
-		       json_extract(m.data,'$.tokens.reasoning'),
-		       json_extract(m.data,'$.tokens.cache.read'),
-		       json_extract(m.data,'$.tokens.cache.write'),
-		       json_extract(m.data,'$.time.created')
-		FROM message m LEFT JOIN session s ON s.id = m.session_id
-		WHERE m.time_updated > ? AND json_extract(m.data,'$.role') = 'assistant'
-		ORDER BY m.time_updated`, since)
-	if err != nil {
+	var legacy, v2 bool
+	if err := db.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='message'),
+		       EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_message')`).Scan(&legacy, &v2); err != nil {
 		return res, err
+	}
+	if !legacy && !v2 {
+		return res, errors.New("opencode: no recognised message table")
+	}
+	// A broken legacy table must not stop collection from the active one.
+	var legacyErr, v2Err error
+	if legacy {
+		legacyErr = readOpenCodeMessages(ctx, db, c, &res, openCodeWatermarkKey, openCodeMessages)
+	}
+	if v2 {
+		v2Err = readOpenCodeMessages(ctx, db, c, &res, openCodeV2WatermarkKey, openCodeV2Messages)
+	}
+	res.Stored, err = c.CommitPending(ctx)
+	return res, errors.Join(legacyErr, v2Err, err)
+}
+
+func readOpenCodeMessages(ctx context.Context, db *sql.DB, c *Ctx, res *Result, key, query string) error {
+	value, err := c.Store.Meta(ctx, key)
+	if err != nil {
+		return err
+	}
+	since, _ := strconv.ParseInt(value, 10, 64)
+	// OpenCode rewrites streaming messages. Leave the most recent second
+	// open for concurrent writes with the same millisecond timestamp.
+	cutoff := time.Now().Add(-time.Second).UnixMilli()
+	rows, err := db.QueryContext(ctx, query, since)
+	if err != nil {
+		return err
 	}
 	defer rows.Close()
 
 	newWatermark := since
+	var scanErr error
 	for rows.Next() {
 		var (
 			id, sessionID                string
@@ -106,12 +144,12 @@ func (a OpenCode) Collect(ctx context.Context, c *Ctx) (Result, error) {
 		res.Scanned++
 		if err := rows.Scan(&id, &sessionID, &updated, &model, &provider, &variant,
 			&subagent, &cost, &tin, &tout, &treason, &tcr, &tcw, &created); err != nil {
-			res.Errors = append(res.Errors, err)
+			// Keep collecting other rows, but retry this table next pass.
+			// Scan errors can quote raw field values, so don't log them.
+			scanErr = errors.New("opencode: invalid message usage metadata")
 			continue
 		}
-		if updated > newWatermark {
-			newWatermark = updated
-		}
+		newWatermark = max(newWatermark, min(updated, cutoff))
 
 		usage := schema.Usage{
 			// opencode reports input net of cache, unlike Codex, so nothing
@@ -129,8 +167,7 @@ func (a OpenCode) Collect(ctx context.Context, c *Ctx) (Result, error) {
 			continue
 		}
 
-		// A response that never completed has no creation time recorded; the
-		// row's own update time is then the only thing that places it.
+		// Some unfinished legacy responses have no creation time.
 		at := created.Int64
 		if at == 0 {
 			at = updated
@@ -169,15 +206,14 @@ func (a OpenCode) Collect(ctx context.Context, c *Ctx) (Result, error) {
 		c.emit(ev)
 	}
 	if err := rows.Err(); err != nil {
-		return res, err
+		return err
 	}
-
-	// Staged, so the watermark commits in the same transaction as the rows it
-	// covers: an interrupted pass keeps both or neither.
+	if scanErr != nil {
+		return scanErr
+	}
+	// Both watermarks commit with the rows they cover.
 	if newWatermark > since {
-		c.StageMeta(openCodeWatermarkKey, strconv.FormatInt(newWatermark, 10))
+		c.StageMeta(key, strconv.FormatInt(newWatermark, 10))
 	}
-	stored, err := c.CommitPending(ctx)
-	res.Stored = stored
-	return res, err
+	return nil
 }
